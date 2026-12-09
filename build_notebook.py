@@ -37,6 +37,9 @@ md("""# Name That LLM — Style Fingerprints + TF-IDF + DeBERTa Ensemble
 **Inputs needed (add them in the notebook sidebar):**
 - Competition data: `name-that-llm` (train.csv, test.csv)
 - Open Pool dataset: `crtproduction/name-that-llm-open-pool`
+- DeBERTa weights dataset: `msabeer/deberta-v3-base-offline` (the model
+  files, so the notebook never downloads anything — this competition
+  forbids internet access in notebooks)
 - GPU accelerator ON (this notebook needs it for step 3).
 
 **Output:** `/kaggle/working/submission.parquet` with columns `id`, `model`.
@@ -44,6 +47,10 @@ md("""# Name That LLM — Style Fingerprints + TF-IDF + DeBERTa Ensemble
 
 code("""import os, gc, re, json, math, time, warnings
 warnings.filterwarnings("ignore")
+# Offline: this competition forbids internet in notebooks, so nothing may
+# be downloaded at run time (model weights come from an attached dataset).
+os.environ["HF_HUB_OFFLINE"] = "1"
+os.environ["TRANSFORMERS_OFFLINE"] = "1"
 import numpy as np
 import pandas as pd
 import torch
@@ -53,13 +60,34 @@ if torch.cuda.is_available():
 """)
 
 code("""# ---- paths: competition data + Open Pool (attached as inputs) ----
-COMP = "/kaggle/input/name-that-llm"
-POOL = "/kaggle/input/name-that-llm-open-pool"
-assert os.path.exists(f"{COMP}/train.csv"), "Attach the competition data as an input!"
+# API-pushed kernels mount competition data under /kaggle/input/competitions/<name>
+# and datasets under /kaggle/input/datasets/<owner>/<slug>; the web editor uses
+# the flat /kaggle/input/<name> layout. Try every layout, fail loudly if none fit.
+def _find_dir(*cands):
+    for c in cands:
+        if os.path.isdir(c):
+            return c
+    return None
+
+print("input root:", os.listdir("/kaggle/input") if os.path.isdir("/kaggle/input") else "NO /kaggle/input")
+COMP = _find_dir("/kaggle/input/name-that-llm",
+                 "/kaggle/input/competitions/name-that-llm")
+POOL = _find_dir("/kaggle/input/name-that-llm-open-pool",
+                 "/kaggle/input/datasets/crtproduction/name-that-llm-open-pool")
+print("COMP:", COMP, "| POOL:", POOL)
+assert COMP is not None and os.path.exists(f"{COMP}/train.csv"), "Attach the competition data as an input!"
 print("competition files:", os.listdir(COMP))
-print("open pool attached:", os.path.exists(f"{POOL}/ntl_open_pool.parquet"))
-if os.path.exists(f"{POOL}/ntl_open_pool.parquet"):
+print("open pool attached:", POOL is not None and os.path.exists(f"{POOL}/ntl_open_pool.parquet"))
+if POOL is not None and os.path.exists(f"{POOL}/ntl_open_pool.parquet"):
     print("open pool files:", os.listdir(POOL))
+
+# DeBERTa weights: attached as a dataset (msabeer/deberta-v3-base-offline),
+# never downloaded - this competition forbids internet in notebooks.
+MODEL_DIR = _find_dir("/kaggle/input/deberta-v3-base-offline",
+                      "/kaggle/input/datasets/msabeer/deberta-v3-base-offline")
+print("MODEL_DIR:", MODEL_DIR)
+assert MODEL_DIR is not None and os.path.exists(f"{MODEL_DIR}/config.json"), "Attach the deberta-v3-base-offline dataset as an input!"
+print("model files:", os.listdir(MODEL_DIR))
 """)
 
 code("""# ---- load official data ----
@@ -267,7 +295,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 from transformers import AutoModelForSequenceClassification, AutoTokenizer, get_linear_schedule_with_warmup
 
-MODEL_NAME = "microsoft/deberta-v3-base"
+MODEL_NAME = MODEL_DIR  # local dataset path (offline - no HuggingFace download)
 MAX_LEN = 256
 BATCH = 16
 EPOCHS = 2
@@ -311,7 +339,12 @@ def collate(batch):
         lb.append(b["label"])
     return torch.tensor(ii), torch.tensor(am), torch.tensor(lb)
 
-model = AutoModelForSequenceClassification.from_pretrained(MODEL_NAME, num_labels=len(MODELS))
+model = AutoModelForSequenceClassification.from_pretrained(MODEL_NAME, num_labels=len(MODELS), torch_dtype=torch.float32)
+# NOTE (v4 fix): v3 crashed in GradScaler.unscale_ with
+# "ValueError: Attempting to unscale FP16 gradients" - the checkpoint loads
+# some weights in fp16, so the scaler refuses to unscale. Loading in float32
+# keeps params fp32 (autocast still gives the fp16 speed) and is the standard
+# AMP setup, so unscale_ works.
 model.to(device)
 train_loader = DataLoader(TextDS(ft_texts, ft_y), batch_size=BATCH, shuffle=True, collate_fn=collate)
 opt = torch.optim.AdamW(model.parameters(), lr=LR, weight_decay=0.01)
